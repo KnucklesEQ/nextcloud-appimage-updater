@@ -26,12 +26,55 @@ die() {
   exit 1
 }
 
+extract_version() {
+  local value="$1"
+  if [[ "$value" =~ ([0-9]+(\.[0-9]+)+) ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+    return 0
+  fi
+  return 1
+}
+
+version_lt() {
+  local lhs="$1"
+  local rhs="$2"
+  local IFS=.
+  local -a lhs_parts=()
+  local -a rhs_parts=()
+  local max_parts=0
+  local i=0
+  local lhs_part=0
+  local rhs_part=0
+
+  read -r -a lhs_parts <<<"$lhs"
+  read -r -a rhs_parts <<<"$rhs"
+
+  if (( ${#lhs_parts[@]} > ${#rhs_parts[@]} )); then
+    max_parts=${#lhs_parts[@]}
+  else
+    max_parts=${#rhs_parts[@]}
+  fi
+
+  for ((i = 0; i < max_parts; i++)); do
+    lhs_part="${lhs_parts[i]:-0}"
+    rhs_part="${rhs_parts[i]:-0}"
+    if (( 10#$lhs_part < 10#$rhs_part )); then
+      return 0
+    fi
+    if (( 10#$lhs_part > 10#$rhs_part )); then
+      return 1
+    fi
+  done
+
+  return 1
+}
+
 show_help() {
   cat <<EOF
 Usage: ${SCRIPT_NAME} [OPTIONS]
 
 Automated updater for Nextcloud AppImage (and other GitHub AppImages).
-Downloads the latest release from GitHub, updates the symlink, and
+Downloads the latest stable release from GitHub, updates the symlink, and
 keeps the previous version as a backup.
 
 Options:
@@ -223,7 +266,7 @@ else
 fi
 
 SYMLINK="${APP_DIR}/${SYMLINK_NAME}"
-API_URL="https://api.github.com/repos/${REPO_SLUG}/releases/latest"
+API_URL="https://api.github.com/repos/${REPO_SLUG}/releases?per_page=100"
 
 arch="$(uname -m)"
 case "$arch" in
@@ -238,9 +281,19 @@ case "$arch" in
     ;;
 esac
 
-release_json="$(curl -fsSL "$API_URL")"
+releases_json="$(curl -fsSL "$API_URL")"
+release_json="$(jq -c '
+  [ .[]
+    | select(.draft == false)
+    | select(.prerelease == false)
+    | select((.tag_name // "") | test("(?i)(rc|beta|alpha)") | not)
+  ][0] // empty
+' <<<"$releases_json")"
+[[ -n "$release_json" ]] || die "No stable release found in GitHub API"
+
 tag_name="$(jq -r '.tag_name // empty' <<<"$release_json")"
 [[ -n "$tag_name" ]] || die "Unable to read tag_name from GitHub API"
+tag_version="${tag_name#v}"
 
 asset_name="$(jq -r --arg arch "$arch" '
   [ .assets[] | select(.name | endswith(".AppImage")) | select(.name | contains($arch)) ][0].name //
@@ -252,25 +305,38 @@ asset_url="$(jq -r --arg arch "$arch" '
   [ .assets[] | select(.name | endswith(".AppImage")) ][0].browser_download_url // empty
 ' <<<"$release_json")"
 
-[[ -n "$asset_name" && -n "$asset_url" ]] || die "No AppImage asset found in latest release"
+[[ -n "$asset_name" && -n "$asset_url" ]] || die "No AppImage asset found in latest stable release"
 
-tag_version="${tag_name#v}"
+asset_version="$(extract_version "$asset_name" || true)"
+[[ -n "$asset_version" ]] || die "Unable to determine version from AppImage asset: $asset_name"
+if [[ "$asset_version" != "$tag_version" ]]; then
+  die "Release mismatch: tag $tag_name points to AppImage $asset_name (version $asset_version)"
+fi
 
 current_target=""
-current_base=""
+current_version=""
 if [[ -L "$SYMLINK" ]]; then
   current_target="$(readlink -f "$SYMLINK" || true)"
   current_name="$(basename "$current_target")"
   case "$current_name" in
     *.AppImage|*.appimage)
-      current_base="${current_name%.*}"
+      current_version="$(extract_version "$current_name" || true)"
       ;;
   esac
 fi
 
-if [[ -n "$current_base" && "$current_base" == *"$tag_version"* ]]; then
+if [[ -n "$current_version" ]]; then
+  log "Current version: $current_version"
+fi
+log "Latest stable version: $tag_version"
+
+if [[ -n "$current_version" && "$current_version" == "$tag_version" ]]; then
   log "Already up to date: $tag_version"
   exit 0
+fi
+
+if [[ -n "$current_version" ]] && version_lt "$tag_version" "$current_version"; then
+  die "Refusing downgrade: current version $current_version is newer than latest stable version $tag_version"
 fi
 
 download_path="${RELEASES_DIR}/${asset_name}"
@@ -315,10 +381,4 @@ for f in "${RELEASES_DIR}"/*.AppImage "${RELEASES_DIR}"/*.appimage; do
   log "Removed old AppImage: $f"
 done
 
-log "Installed version: $tag_version"
-log "Symlink target: $(readlink -f "$SYMLINK")"
-if [[ "$removed_any" -eq 0 ]]; then
-  log "No old versions removed"
-fi
-
-relocate_script
+log "Installed version: $asset_version"
